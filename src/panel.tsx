@@ -775,7 +775,9 @@ function SettingsView({
         ? !!apiKey
         : provider === 'bedrock'
           ? !!apiKey
-          : false;
+          : provider === 'gemini'
+            ? !!apiKey
+            : false;
 
   const loadModels = async () => {
     if (!canFetchModels) {

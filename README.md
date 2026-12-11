@@ -53,7 +53,8 @@ The LLM actively explores—requesting the table of contents, navigating section
                                          │ REST
 ┌────────────────────────────────────────▼────────────────┐
 │  Server Extension (Python)                              │
-│  - LLM proxy (OpenAI / Anthropic / Bedrock / Enki Gate) │
+│  - LLM proxy (OpenAI / Anthropic / Bedrock / Gemini /   │
+│    Enki Gate)                                           │
 │  - nblibram CLI proxy (query execution)                 │
 │  - Session storage (.mynerva files)                     │
 │  - Enki Gate device flow authentication                 │
@@ -87,7 +88,7 @@ The LLM actively explores—requesting the table of contents, navigating section
 | Action confirmation | Batch confirmation supported; per-notebook auto-approval available                                 |
 | Mutation validation | Optimistic locking via `_hash`; must read before write                                             |
 | Error handling      | API failure: retry with limit (3). Hash mismatch / user rejection: feedback to LLM, no retry count |
-| LLM providers       | OpenAI (+ compatible endpoints), Anthropic, Amazon Bedrock (Converse API), Enki Gate (device flow) |
+| LLM providers       | OpenAI (+ compatible endpoints), Anthropic, Amazon Bedrock, Google Gemini, Enki Gate (device flow) |
 
 ### UI
 
@@ -254,7 +255,8 @@ Administrators can provide default LLM settings via environment variables. Users
 | `MYNERVA_ANTHROPIC_API_KEY` | Default Anthropic API key                                       |
 | `MYNERVA_BEDROCK_API_KEY`   | Default Amazon Bedrock short-term or long-term API key (bearer) |
 | `MYNERVA_BEDROCK_REGION`    | AWS region for Bedrock requests                                 |
-| `MYNERVA_DEFAULT_PROVIDER`  | Default provider (`openai`, `anthropic`, or `bedrock`)          |
+| `MYNERVA_GEMINI_API_KEY`    | Default Google Gemini API key                                   |
+| `MYNERVA_DEFAULT_PROVIDER`  | Default provider (`openai`, `anthropic`, `bedrock`, `gemini`)   |
 | `MYNERVA_DEFAULT_MODEL`     | Default model name (optional, fetched from endpoint if not set) |
 | `MYNERVA_DEFAULTS_ONLY`     | Lock LLM settings to admin defaults (hides settings UI)         |
 
@@ -282,6 +284,16 @@ To use it:
 4. Click the refresh icon next to the model dropdown. The list is populated from Bedrock's `/inference-profiles` API, filtered by the bedrock entry in `jupyter_mynerva/models.json`
 
 Extended thinking (a.k.a reasoning) is enabled automatically for Anthropic-family model IDs (those whose ID contains `claude` or `anthropic`), giving the same UX as the dedicated Anthropic provider.
+
+### Google Gemini (Interactions API)
+
+The `gemini` provider streams responses from the Gemini API's Interactions API using a Gemini API key (created in Google AI Studio). Vertex AI is not supported.
+
+To use it:
+
+1. Select "Google Gemini" in Settings
+2. Paste your Gemini API key
+3. Click the refresh icon next to the model dropdown. The list is fetched from the Gemini API and filtered by the gemini entry in `jupyter_mynerva/models.json`
 
 ### Enki Gate
 

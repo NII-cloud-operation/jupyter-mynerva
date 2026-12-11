@@ -39,11 +39,13 @@ from jupyter_mynerva.routes import (
     _build_anthropic_params,
     _anthropic_thinking_config,
     _build_bedrock_converse_body,
+    _build_gemini_input,
     _send_sse,
     sse_serializer,
     chat_openai,
     chat_anthropic,
     chat_bedrock_converse,
+    chat_gemini,
 )
 from jupyter_mynerva.echo_agent import chat_echo
 from jupyter_mynerva.handlers.nbsearch import (
@@ -2782,6 +2784,206 @@ async def test_get_default_config_multi_provider_with_explicit(monkeypatch):
 
     defaults = await get_default_config()
     assert defaults['provider'] == 'bedrock'
+
+
+# --- Gemini (Interactions API) ---
+
+def test_filter_models_gemini_keeps_text_models_only():
+    spec = _load_model_spec()['gemini']
+    result = _filter_models([
+        'gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.5-flash-lite',
+        'gemini-3.1-pro-preview', 'gemini-flash-latest',
+        'gemini-3.1-flash-image', 'gemini-nano-banana-3',
+        'gemini-3.8-flash-tts', 'gemini-3.8-live', 'gemini-4-live-translate',
+        'gemini-2.5-flash-native-audio-preview-12-2025',
+        'gemini-transcribe-1', 'gemini-embedding-2',
+        'gemini-robotics-er-2-preview', 'gemini-omni-1.2-flash',
+        'gemini-decision-1', 'gemini-3.1-pro-preview-customtools',
+        'gemma-4-31b-it', 'lyria-3.5',
+    ], spec['allow'], spec['deny'])
+    assert result == [
+        'gemini-3.1-pro-preview', 'gemini-3.5-flash-lite', 'gemini-3.8-flash',
+        'gemini-4-hydrogen', 'gemini-flash-latest']
+
+
+async def test_fetch_chat_models_gemini_strips_prefix_and_sorts_desc(monkeypatch):
+    _chat_models_cache.clear()
+    monkeypatch.setattr('jupyter_mynerva.routes._load_model_spec',
+                        lambda: {'gemini': {'allow': ['gemini-*'], 'deny': []}})
+    models = []
+    for name in ['models/gemini-3.8-flash', 'models/gemini-4-hydrogen',
+                 'models/gemma-4-31b-it']:
+        m = MagicMock()
+        m.name = name
+        models.append(m)
+
+    with patch('jupyter_mynerva.routes.GenAIClient') as MockClient:
+        MockClient.return_value.aio.models.list = AsyncMock(
+            return_value=_async_iter(models))
+        result = await _fetch_chat_models('gemini', 'gemini-key')
+
+    assert result == ['gemini-4-hydrogen', 'gemini-3.8-flash']
+    MockClient.assert_called_once_with(api_key='gemini-key')
+
+
+async def test_get_default_config_picks_gemini_when_only_gemini_configured(monkeypatch):
+    from jupyter_mynerva.routes import get_default_api_key, get_default_config
+    monkeypatch.setattr('jupyter_mynerva.routes._DEFAULT_CONFIG', {
+        'gemini_api_key': 'g', 'model': 'gemini-4-hydrogen',
+    })
+
+    defaults = await get_default_config()
+    assert defaults == {'provider': 'gemini', 'model': 'gemini-4-hydrogen'}
+    assert get_default_api_key('gemini') == 'g'
+
+
+def test_build_gemini_input_folds_system_and_maps_turns():
+    thought = {'type': 'thought', 'signature': 'c2ln'}
+    call = {'type': 'function_call', 'id': 'fc_1', 'name': 'getToc',
+            'arguments': {}}
+    call2 = {'type': 'function_call', 'id': 'fc_2', 'name': 'getCells',
+             'arguments': {'query': {'start': 0}}}
+    system_text, steps = _build_gemini_input([
+        {'role': 'system', 'content': 'A'},
+        {'role': 'system', 'content': 'B'},
+        {'role': 'user', 'content': 'hi'},
+        {'role': 'assistant', 'content': '', 'assistantBlocks': [thought, call, call2]},
+        {'role': 'user', 'content': '[Tool results]', 'toolResults': [
+            {'id': 'fc_1', 'result': 'toc'},
+            {'id': 'fc_2', 'result': 'boom', 'isError': True},
+        ]},
+        {'role': 'assistant', 'content': 'done'},
+    ])
+
+    assert system_text == 'A\n\nB'
+    assert steps == [
+        {'type': 'user_input', 'content': [{'type': 'text', 'text': 'hi'}]},
+        thought,
+        call,
+        call2,
+        {'type': 'function_result', 'call_id': 'fc_1', 'name': 'getToc',
+         'result': [{'type': 'text', 'text': 'toc'}]},
+        {'type': 'function_result', 'call_id': 'fc_2', 'name': 'getCells',
+         'result': [{'type': 'text', 'text': 'boom'}], 'is_error': True},
+        {'type': 'model_output', 'content': [{'type': 'text', 'text': 'done'}]},
+    ]
+
+
+def _gemini_events(payloads):
+    """Parse wire-format SSE payloads into the SDK's event models."""
+    from google.genai._gaos.types.interactions.interactionsseevent import (
+        InteractionSSEEvent,
+    )
+    from pydantic import TypeAdapter
+    adapter = TypeAdapter(InteractionSSEEvent)
+    return [adapter.validate_python(p) for p in payloads]
+
+
+async def _run_chat_gemini(payloads, messages, tools=None):
+    handler = MagicMock()
+    with patch('jupyter_mynerva.routes.GenAIClient') as MockClient:
+        create = AsyncMock(return_value=_async_iter(_gemini_events(payloads)))
+        MockClient.return_value.aio.interactions.create = create
+        await chat_gemini(handler, 'key', 'gemini-4-hydrogen', messages, tools)
+    return handler, create
+
+
+@pytest.mark.asyncio
+async def test_chat_gemini_text_flow():
+    handler, create = await _run_chat_gemini([
+        {'event_type': 'interaction.created',
+         'interaction': {'id': 'v1', 'status': 'in_progress'}},
+        {'event_type': 'step.start', 'index': 0, 'step': {'type': 'model_output'}},
+        {'event_type': 'step.delta', 'index': 0,
+         'delta': {'type': 'text', 'text': 'Hi'}},
+        {'event_type': 'step.delta', 'index': 0,
+         'delta': {'type': 'text', 'text': ' there!'}},
+        {'event_type': 'step.stop', 'index': 0},
+        {'event_type': 'interaction.completed',
+         'interaction': {'id': 'v1', 'status': 'completed'}},
+    ], [{'role': 'system', 'content': 'sys'}, {'role': 'user', 'content': 'hello'}])
+
+    payloads, written = _parse_sse_payloads(handler)
+    assert payloads == [
+        {'type': 'content_block_start', 'content_type': 'text'},
+        {'type': 'content_block_delta', 'content_type': 'text', 'delta': 'Hi'},
+        {'type': 'content_block_delta', 'content_type': 'text', 'delta': ' there!'},
+        {'type': 'content_block_stop', 'content_type': 'text'},
+        {'type': 'message_done', 'text': 'Hi there!', 'stop_reason': 'completed',
+         'tool_calls': [],
+         'assistant_blocks': [{'type': 'model_output', 'content': [
+             {'type': 'text', 'text': 'Hi there!'}]}]},
+    ]
+    assert written[-1] == 'data: [DONE]\n\n'
+
+    kwargs = create.call_args.kwargs
+    assert kwargs['model'] == 'gemini-4-hydrogen'
+    assert kwargs['store'] is False
+    assert kwargs['stream'] is True
+    assert kwargs['system_instruction'] == 'sys'
+    assert kwargs['input'] == [
+        {'type': 'user_input', 'content': [{'type': 'text', 'text': 'hello'}]}]
+    assert 'tools' not in kwargs
+
+
+@pytest.mark.asyncio
+async def test_chat_gemini_thought_and_tool_call_round_trip():
+    tools = [{'name': 'getCells', 'description': 'd',
+              'parameters': {'type': 'object'}}]
+    handler, create = await _run_chat_gemini([
+        {'event_type': 'step.start', 'index': 0, 'step': {'type': 'thought'}},
+        {'event_type': 'step.delta', 'index': 0, 'delta': {
+            'type': 'thought_summary',
+            'content': {'type': 'text', 'text': 'Need cells.'}}},
+        {'event_type': 'step.delta', 'index': 0,
+         'delta': {'type': 'thought_signature', 'signature': 'c2ln'}},
+        {'event_type': 'step.stop', 'index': 0},
+        {'event_type': 'step.start', 'index': 1, 'step': {
+            'type': 'function_call', 'id': 'fc_1', 'name': 'getCells',
+            'arguments': {}}},
+        {'event_type': 'step.delta', 'index': 1, 'delta': {
+            'type': 'arguments_delta', 'arguments': '{"query": {"sta'}},
+        {'event_type': 'step.delta', 'index': 1, 'delta': {
+            'type': 'arguments_delta', 'arguments': 'rt": 0}}'}},
+        {'event_type': 'step.stop', 'index': 1},
+        {'event_type': 'interaction.completed',
+         'interaction': {'id': 'v1', 'status': 'requires_action'}},
+    ], [{'role': 'user', 'content': 'show'}], tools)
+
+    payloads, _ = _parse_sse_payloads(handler)
+    assert payloads[:3] == [
+        {'type': 'content_block_start', 'content_type': 'thinking'},
+        {'type': 'content_block_delta', 'content_type': 'thinking',
+         'delta': 'Need cells.'},
+        {'type': 'content_block_stop', 'content_type': 'thinking'},
+    ]
+    done = payloads[-1]
+    assert done['stop_reason'] == 'tool_use'
+    assert done['text'] == ''
+    assert done['tool_calls'] == [
+        {'id': 'fc_1', 'name': 'getCells', 'input': {'query': {'start': 0}}}]
+    assert done['assistant_blocks'] == [
+        {'type': 'thought', 'signature': 'c2ln',
+         'summary': [{'type': 'text', 'text': 'Need cells.'}]},
+        {'type': 'function_call', 'id': 'fc_1', 'name': 'getCells',
+         'arguments': {'query': {'start': 0}}},
+    ]
+    assert create.call_args.kwargs['tools'] == [
+        {'type': 'function', 'name': 'getCells', 'description': 'd',
+         'parameters': {'type': 'object'}}]
+
+
+@pytest.mark.asyncio
+async def test_chat_gemini_error_event():
+    handler, _ = await _run_chat_gemini([
+        {'event_type': 'error',
+         'error': {'code': 'gateway_timeout', 'message': 'Deadline expired'}},
+    ], [{'role': 'user', 'content': 'hi'}])
+
+    payloads, written = _parse_sse_payloads(handler)
+    assert payloads == [{'type': 'error',
+                         'error': 'Gemini error (gateway_timeout): Deadline expired'}]
+    assert written[-1] == 'data: [DONE]\n\n'
 
 
 # --- nbsearch summary context-overflow map-reduce ---
