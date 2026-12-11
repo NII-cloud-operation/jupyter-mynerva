@@ -4,11 +4,11 @@ description: jupyter_mynerva/models.json の allow/deny パターンの妥当性
 
 # モデルリスト spec 見直し
 
-`jupyter_mynerva/models.json` の allow/deny パターンを最新の OpenAI / Anthropic モデルカタログと照合し、必要な更新を提示する。
+`jupyter_mynerva/models.json` の allow/deny パターンを最新の OpenAI / Anthropic / Gemini モデルカタログと照合し、必要な更新を提示する。
 
 ## 背景
 
-ProvidersHandler は実行時に `OpenAI().models.list()` / `Anthropic().models.list()` を呼び、`models.json` の glob allow/deny で絞り込んでフロントに返す。allow パターンが古いと新モデルが UI に出ず、deny が甘いとストリーミング非対応モデルや古い snapshot が混じる。本 skill はパターンの妥当性を半自動で検証する。
+ProvidersHandler は実行時に `OpenAI().models.list()` / `Anthropic().models.list()` / `genai.Client().models.list()` を呼び、`models.json` の glob allow/deny で絞り込んでフロントに返す。allow パターンが古いと新モデルが UI に出ず、deny が甘いとストリーミング非対応モデルや古い snapshot が混じる。本 skill はパターンの妥当性を半自動で検証する。
 
 ## 実施手順
 
@@ -16,10 +16,11 @@ ProvidersHandler は実行時に `OpenAI().models.list()` / `Anthropic().models.
    - `jupyter_mynerva/models.json` を読む
    - `jupyter_mynerva/routes.py` の `_filter_models()` の挙動を確認
 
-2. **両プロバイダーの最新モデル情報を取得**
+2. **各プロバイダーの最新モデル情報を取得**
    - OpenAI: <https://platform.openai.com/docs/models> / リリースノート
    - Anthropic: <https://docs.anthropic.com/en/docs/about-claude/models> / リリースノート
-   - 可能なら `models.list()` API を直接叩いた結果（`MYNERVA_OPENAI_API_KEY` / `MYNERVA_ANTHROPIC_API_KEY` がある環境で）
+   - Gemini: <https://ai.google.dev/gemini-api/docs/models> / リリースノート
+   - 可能なら `models.list()` API を直接叩いた結果（`MYNERVA_OPENAI_API_KEY` / `MYNERVA_ANTHROPIC_API_KEY` / `MYNERVA_GEMINI_API_KEY` がある環境で）
 
 3. **絞り込み結果を検証**
    - 現 allow/deny を実 API レスポンスに適用した結果のリストを表示

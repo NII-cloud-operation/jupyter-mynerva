@@ -62,6 +62,14 @@ def Anthropic(*args, **kwargs):
     return _Anthropic(*args, **kwargs)
 
 
+def GenAIClient(api_key):
+    # No SDK retries: it sleeps for the server's Retry-After before retrying,
+    # and a 429 for a model without quota asks for hours, hanging the request.
+    from google.genai import Client as _Client
+    return _Client(api_key=api_key,
+                   http_options={'retry_options': {'attempts': 1}})
+
+
 def Fernet(*args, **kwargs):
     from cryptography.fernet import Fernet as _Fernet
     return _Fernet(*args, **kwargs)
@@ -71,6 +79,7 @@ PROVIDERS = [
     {'id': 'openai', 'displayName': 'OpenAI'},
     {'id': 'anthropic', 'displayName': 'Anthropic'},
     {'id': 'bedrock', 'displayName': 'Amazon Bedrock (Converse)'},
+    {'id': 'gemini', 'displayName': 'Google Gemini'},
     {'id': 'enki-gate', 'displayName': 'Enki Gate'}
 ]
 
@@ -140,6 +149,10 @@ if 'MYNERVA_ANTHROPIC_API_KEY' in os.environ:
     _DEFAULT_CONFIG['anthropic_api_key'] = os.environ['MYNERVA_ANTHROPIC_API_KEY']
     del os.environ['MYNERVA_ANTHROPIC_API_KEY']
 
+if 'MYNERVA_GEMINI_API_KEY' in os.environ:
+    _DEFAULT_CONFIG['gemini_api_key'] = os.environ['MYNERVA_GEMINI_API_KEY']
+    del os.environ['MYNERVA_GEMINI_API_KEY']
+
 if 'MYNERVA_DEFAULT_PROVIDER' in os.environ:
     _DEFAULT_CONFIG['provider'] = os.environ['MYNERVA_DEFAULT_PROVIDER']
 
@@ -184,6 +197,7 @@ _chat_models_cache = cachetools.TTLCache(maxsize=8, ttl=300)
 _PROVIDER_KEY_FIELD = {
     'openai': 'openai_api_key',
     'anthropic': 'anthropic_api_key',
+    'gemini': 'gemini_api_key',
 }
 
 
@@ -195,7 +209,9 @@ async def _fetch_chat_models(provider_id, api_key):
     """Fetch chat models, filter via models.json spec, sort by release date DESC.
 
     Uses the provider's own `created` / `created_at` timestamp so newest
-    releases bubble to the top of the UI dropdown automatically.
+    releases bubble to the top of the UI dropdown automatically. Gemini's
+    model list carries no release date, so its IDs are sorted DESC instead
+    (higher version numbers first).
     """
     cache_key = (provider_id, api_key)
     if cache_key in _chat_models_cache:
@@ -204,15 +220,19 @@ async def _fetch_chat_models(provider_id, api_key):
     if provider_id == 'openai':
         # m.created is a Unix int seconds since epoch
         response = await AsyncOpenAI(api_key=api_key).models.list()
-        created = {m.id: m.created for m in response.data}
+        sort_keys = {m.id: m.created for m in response.data}
     elif provider_id == 'anthropic':
         # m.created_at is a datetime
         response = await AsyncAnthropic(api_key=api_key).models.list()
-        created = {m.id: m.created_at.timestamp() for m in response.data}
+        sort_keys = {m.id: m.created_at.timestamp() for m in response.data}
+    elif provider_id == 'gemini':
+        pager = await GenAIClient(api_key=api_key).aio.models.list()
+        ids = [m.name.removeprefix('models/') async for m in pager]
+        sort_keys = {model_id: model_id for model_id in ids}
     else:
         raise ValueError(f'Unknown chat provider: {provider_id}')
-    filtered = _filter_models(list(created), spec['allow'], spec.get('deny', []))
-    models = sorted(filtered, key=lambda m: created[m], reverse=True)
+    filtered = _filter_models(list(sort_keys), spec['allow'], spec.get('deny', []))
+    models = sorted(filtered, key=lambda m: sort_keys[m], reverse=True)
     _chat_models_cache[cache_key] = models
     return models
 
@@ -221,7 +241,7 @@ async def _get_provider_models(provider_id, api_key='', base_url='', region=''):
     """Returns model list for the given provider credentials.
 
     OpenAI-compatible custom endpoints return raw /v1/models results.
-    Official OpenAI and Anthropic providers apply the models.json filter.
+    Official OpenAI, Anthropic and Gemini providers apply the models.json filter.
     Bedrock provider fetches from the inference-profiles management API.
     """
     if provider_id == 'openai':
@@ -230,7 +250,7 @@ async def _get_provider_models(provider_id, api_key='', base_url='', region=''):
         if not api_key:
             return []
         return await _fetch_chat_models(provider_id, api_key)
-    if provider_id == 'anthropic':
+    if provider_id in ('anthropic', 'gemini'):
         if not api_key:
             return []
         return await _fetch_chat_models(provider_id, api_key)
@@ -353,11 +373,13 @@ async def get_default_config():
                       _DEFAULT_CONFIG.get('openai_base_url'))
     has_anthropic = bool(_DEFAULT_CONFIG.get('anthropic_api_key'))
     has_bedrock = bool(_DEFAULT_CONFIG.get('bedrock_api_key'))
+    has_gemini = bool(_DEFAULT_CONFIG.get('gemini_api_key'))
 
     candidates = [name for name, present in (
         ('openai', has_openai),
         ('anthropic', has_anthropic),
         ('bedrock', has_bedrock),
+        ('gemini', has_gemini),
     ) if present]
     if not candidates:
         return None
@@ -396,6 +418,8 @@ def get_default_api_key(provider):
         return _DEFAULT_CONFIG.get('anthropic_api_key')
     elif provider == 'bedrock':
         return _DEFAULT_CONFIG.get('bedrock_api_key')
+    elif provider == 'gemini':
+        return _DEFAULT_CONFIG.get('gemini_api_key')
     return None
 
 
@@ -1063,6 +1087,147 @@ async def chat_bedrock_converse(handler, api_key, region, model, messages,
                         'assistant_blocks': assistant_blocks})
 
 
+def _build_gemini_input(messages):
+    """Build the Interactions API `system_instruction` and `input` steps.
+
+    System messages fold into `system_instruction`. Assistant turns carry their
+    native steps verbatim (`assistantBlocks`) so thought signatures round trip.
+    Tool results become `function_result` steps, which the API requires to name
+    the function they answer.
+    """
+    steps = []
+    system_text = None
+    call_names = {}
+    for m in messages:
+        role = m.get('role')
+        if role == 'system':
+            content = m.get('content', '')
+            if system_text is None:
+                system_text = content
+            else:
+                system_text += '\n\n' + content
+        elif role == 'assistant':
+            blocks = m.get('assistantBlocks')
+            if blocks:
+                steps.extend(blocks)
+                call_names.update((b['id'], b['name']) for b in blocks
+                                  if b['type'] == 'function_call')
+            else:
+                steps.append({'type': 'model_output', 'content': [
+                    {'type': 'text', 'text': m.get('content', '')}]})
+        else:
+            tool_results = m.get('toolResults')
+            if tool_results:
+                for r in tool_results:
+                    steps.append({
+                        'type': 'function_result',
+                        'call_id': r['id'],
+                        'name': call_names[r['id']],
+                        'result': [{'type': 'text', 'text': r['result']}],
+                        **({'is_error': True} if r.get('isError') else {}),
+                    })
+            else:
+                steps.append({'type': 'user_input', 'content': [
+                    {'type': 'text', 'text': m.get('content', '')}]})
+    return system_text, steps
+
+
+def _append_gemini_text(parts, text):
+    """Append streamed text to a step's content list as one text block."""
+    if parts and parts[-1]['type'] == 'text':
+        parts[-1]['text'] += text
+    else:
+        parts.append({'type': 'text', 'text': text})
+
+
+# Interactions step type -> Mynerva display content_type
+_GEMINI_DISPLAY_TYPES = {'thought': 'thinking', 'model_output': 'text'}
+
+
+@sse_serializer
+async def chat_gemini(handler, api_key, model, messages, tools=None):
+    """Serializer for the Gemini Interactions API.
+
+    Runs stateless (`store=False`): the whole history is resent each turn, like
+    the other providers. The stream reports steps as start/delta/stop events and
+    its final event omits them, so the steps are reassembled here to round trip
+    as `assistantBlocks`.
+    """
+    system_text, steps_input = _build_gemini_input(messages)
+    create_kwargs = {
+        'model': model,
+        'input': steps_input,
+        'store': False,
+        'stream': True,
+        'generation_config': {'thinking_summaries': 'auto'},
+    }
+    if system_text:
+        create_kwargs['system_instruction'] = system_text
+    if tools:
+        create_kwargs['tools'] = _build_openai_tools(tools)
+
+    steps = []           # assistant steps in arrival order
+    open_steps = {}      # stream index -> step being streamed
+    arguments = {}       # stream index -> accumulated function_call JSON
+    status = 'completed'
+
+    client = GenAIClient(api_key=api_key)
+    stream = await client.aio.interactions.create(**create_kwargs)
+    async for event in stream:
+        if event.event_type == 'step.start':
+            step = event.step.model_dump(mode='json', exclude_none=True)
+            steps.append(step)
+            open_steps[event.index] = step
+            if step['type'] in _GEMINI_DISPLAY_TYPES:
+                _block_start(handler, _GEMINI_DISPLAY_TYPES[step['type']])
+
+        elif event.event_type == 'step.delta':
+            step = open_steps[event.index]
+            delta = event.delta
+            if delta.type == 'text':
+                _append_gemini_text(step.setdefault('content', []), delta.text)
+                _block_delta(handler, 'text', delta.text)
+            elif delta.type == 'thought_summary':
+                if delta.content.type == 'text':
+                    _append_gemini_text(step.setdefault('summary', []),
+                                        delta.content.text)
+                    _block_delta(handler, 'thinking', delta.content.text)
+            elif delta.type == 'thought_signature':
+                step['signature'] = delta.signature
+            elif delta.type == 'arguments_delta':
+                arguments[event.index] = (
+                    arguments.get(event.index, '') + delta.arguments)
+
+        elif event.event_type == 'step.stop':
+            step = open_steps.pop(event.index)
+            if event.index in arguments:
+                step['arguments'] = json.loads(arguments.pop(event.index))
+            if step['type'] in _GEMINI_DISPLAY_TYPES:
+                _block_stop(handler, _GEMINI_DISPLAY_TYPES[step['type']])
+
+        elif event.event_type == 'interaction.completed':
+            status = event.interaction.status
+
+        elif event.event_type == 'error':
+            raise ValueError(f'Gemini error ({event.error.code}): '
+                             f'{event.error.message}')
+
+    tool_calls = [
+        {'id': s['id'], 'name': s['name'], 'input': s['arguments']}
+        for s in steps if s['type'] == 'function_call'
+    ]
+    text = ''.join(
+        part['text']
+        for s in steps if s['type'] == 'model_output'
+        for part in s.get('content', []) if part['type'] == 'text'
+    )
+    _send_sse(handler, {'type': 'message_done',
+                        'text': text,
+                        'stop_reason': 'tool_use' if tool_calls else status,
+                        'tool_calls': tool_calls,
+                        'assistant_blocks': steps})
+
+
 class ChatHandler(APIHandler):
     @tornado.web.authenticated
     async def post(self):
@@ -1107,6 +1272,14 @@ class ChatHandler(APIHandler):
                 self.finish(json.dumps({'error': 'API key not configured'}))
                 return
             await chat_anthropic(self, api_key, model, messages, tools)
+            return
+
+        if provider == 'gemini':
+            if not api_key:
+                self.set_status(500)
+                self.finish(json.dumps({'error': 'API key not configured'}))
+                return
+            await chat_gemini(self, api_key, model, messages, tools)
             return
 
         if provider == 'bedrock':
@@ -1464,7 +1637,7 @@ class ProviderModelsHandler(APIHandler):
         base_url = data.get('baseUrl', '') if provider == 'openai' else ''
         region = data.get('region', '') if provider == 'bedrock' else ''
 
-        if provider not in ('openai', 'anthropic', 'bedrock'):
+        if provider not in ('openai', 'anthropic', 'bedrock', 'gemini'):
             self.set_status(400)
             self.finish(json.dumps({'error': f'Unsupported provider: {provider}'}))
             return

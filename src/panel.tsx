@@ -775,7 +775,9 @@ function SettingsView({
         ? !!apiKey
         : provider === 'bedrock'
           ? !!apiKey
-          : false;
+          : provider === 'gemini'
+            ? !!apiKey
+            : false;
 
   const loadModels = async () => {
     if (!canFetchModels) {
@@ -1764,7 +1766,9 @@ function MynervaComponent({
   const hasPendingActions = messages.some((msg, msgIndex) =>
     (msg.toolCalls || []).some((_, actionIndex) => {
       const status = getActionStatus(msgIndex, actionIndex);
-      return status === 'pending' || status === 'approved';
+      return (
+        status === 'pending' || status === 'approved' || status === 'executing'
+      );
     })
   );
 

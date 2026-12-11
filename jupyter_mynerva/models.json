@@ -31,6 +31,25 @@
       "*-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]"
     ]
   },
+  "gemini": {
+    "allow": [
+      "gemini-*"
+    ],
+    "deny": [
+      "*-image*",
+      "*-nano-banana*",
+      "*-tts*",
+      "*-live*",
+      "*-native-audio*",
+      "*-transcribe*",
+      "*-embedding*",
+      "*-robotics*",
+      "*-omni*",
+      "*-computer-use*",
+      "*-decision*",
+      "*-customtools"
+    ]
+  },
   "bedrock": {
     "allow": [
       "*"

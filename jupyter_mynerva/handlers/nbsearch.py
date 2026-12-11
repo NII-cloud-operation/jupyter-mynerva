@@ -674,6 +674,13 @@ class NBSearchHandler(APIHandler):
             return ''.join(
                 block.text for block in response.content if block.type == 'text'
             ).strip()
+        if provider == 'gemini':
+            client = routes.GenAIClient(api_key=api_key)
+            system_text, steps = routes._build_gemini_input(messages)
+            interaction = await client.aio.interactions.create(
+                model=model, input=steps, system_instruction=system_text,
+                store=False)
+            return interaction.output_text.strip()
         raise tornado.web.HTTPError(400, reason=f'Unknown provider: {provider}')
 
     async def _summarize_adaptive(
