@@ -1766,7 +1766,9 @@ function MynervaComponent({
   const hasPendingActions = messages.some((msg, msgIndex) =>
     (msg.toolCalls || []).some((_, actionIndex) => {
       const status = getActionStatus(msgIndex, actionIndex);
-      return status === 'pending' || status === 'approved';
+      return (
+        status === 'pending' || status === 'approved' || status === 'executing'
+      );
     })
   );
 
