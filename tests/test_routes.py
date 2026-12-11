@@ -2986,6 +2986,27 @@ async def test_chat_gemini_error_event():
     assert written[-1] == 'data: [DONE]\n\n'
 
 
+async def test_nbsearch_run_summary_gemini():
+    with patch('jupyter_mynerva.routes.GenAIClient') as MockClient:
+        create = AsyncMock(return_value=MagicMock(output_text=' セル2-3では... \n'))
+        MockClient.return_value.aio.interactions.create = create
+        result = await NBSearchHandler._run_summary(
+            MagicMock(), 'gemini', 'gemini-4-hydrogen', 'gemini-key', '', {},
+            _build_summary_messages([{'source': 'pip install awscli'}]))
+
+    assert result == 'セル2-3では...'
+    MockClient.assert_called_once_with(api_key='gemini-key')
+    create.assert_awaited_once_with(
+        model='gemini-4-hydrogen',
+        input=[{'type': 'user_input', 'content': [{
+            'type': 'text',
+            'text': json.dumps({'cells': [{'source': 'pip install awscli'}]}),
+        }]}],
+        system_instruction='summarize',
+        store=False,
+    )
+
+
 # --- nbsearch summary context-overflow map-reduce ---
 
 
